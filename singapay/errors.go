@@ -1,9 +1,16 @@
 package singapay
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"unicode/utf8"
 )
 
 // ResponseCode is a Singapay SP-code. It describes what happened to the *request*, not to
@@ -115,6 +122,11 @@ type Error struct {
 	Message string
 	// Fields carries per-field validation detail, sent with SP018.
 	Fields map[string]any
+	// Detail is data.message on an error envelope: Singapay's own sentence about what was
+	// wrong, such as "Validation error `bank_code`: `The bank code field is required.`".
+	// The response-code reference says SP018 carries data.errors; the OpenAPI examples
+	// carry data.message instead. Both are kept, and Reason renders whichever came.
+	Detail string
 	// Body is the raw response, kept because a payout Singapay refuses is argued over
 	// what it actually sent back.
 	Body []byte
@@ -134,6 +146,166 @@ func (e *Error) Error() string {
 }
 
 func (e *Error) Unwrap() error { return e.Err }
+
+// maxReasonBytes and maxLogBody bound what Reason and LogBody return. An error body is a
+// few hundred bytes; anything far larger is an HTML page or a list, and its head is the
+// part that says what went wrong.
+const (
+	maxReasonBytes = 1024
+	maxLogBody     = 2048
+)
+
+// Reason is what Singapay said was wrong with the request, as one line: every field of
+// data.errors, sorted by name so two identical refusals log identically, then
+// data.message. It is "" when the answer carried neither.
+//
+// It is deliberately not part of Error(). Error() is what a refused payout stores as its
+// failure_reason, which the app and the web show the seller under "Alasan"; Singapay's own
+// wording is for the logs.
+func (e *Error) Reason() string {
+	if e == nil {
+		return ""
+	}
+
+	keys := make([]string, 0, len(e.Fields))
+	for k := range e.Fields {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	parts := make([]string, 0, len(keys)+1)
+	for _, k := range keys {
+		parts = append(parts, k+": "+fieldText(e.Fields[k]))
+	}
+	if detail := strings.TrimSpace(e.Detail); detail != "" {
+		parts = append(parts, detail)
+	}
+	return truncateText(strings.Join(parts, "; "), maxReasonBytes)
+}
+
+// fieldText renders one data.errors entry. Laravel sends a list of messages per field;
+// a bare string, or anything else, is rendered rather than dropped.
+func fieldText(v any) string {
+	switch t := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return t
+	case []any:
+		msgs := make([]string, 0, len(t))
+		for _, m := range t {
+			msgs = append(msgs, fieldText(m))
+		}
+		return strings.Join(msgs, " | ")
+	default:
+		b, err := json.Marshal(t)
+		if err != nil {
+			return fmt.Sprint(t)
+		}
+		return string(b)
+	}
+}
+
+// LogBody is the raw response made safe for a log line. Account numbers keep their last
+// four digits, holder names, emails and phone numbers are reduced to their length, and the
+// result is cut at maxLogBody bytes. A body that is not JSON keeps its text, with every run
+// of six or more digits masked the same way.
+//
+// Body is the one place that still holds whatever Singapay sent when the answer fits
+// none of the shapes classify knows. Logging it raw would put a beneficiary's full account
+// number and the bank's name for its holder in the logs: an SP003 answer echoes both.
+func (e *Error) LogBody() string {
+	if e == nil || len(bytes.TrimSpace(e.Body)) == 0 {
+		return ""
+	}
+
+	var doc any
+	if err := json.Unmarshal(e.Body, &doc); err != nil {
+		return truncateText(longDigitRun.ReplaceAllStringFunc(string(e.Body), maskDigits), maxLogBody)
+	}
+	out, err := json.Marshal(sanitizeForLog("", doc))
+	if err != nil {
+		return ""
+	}
+	return truncateText(string(out), maxLogBody)
+}
+
+var longDigitRun = regexp.MustCompile(`\d{6,}`)
+
+// sanitizeForLog masks the values a log line must not carry, chosen by their key. key is
+// the name the value sits under, which a list hands down to its elements.
+func sanitizeForLog(key string, v any) any {
+	switch t := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(t))
+		for k, val := range t {
+			out[k] = sanitizeForLog(k, val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(t))
+		for i, val := range t {
+			out[i] = sanitizeForLog(key, val)
+		}
+		return out
+	case string:
+		switch {
+		case isAccountNumberKey(key):
+			return maskDigits(t)
+		case isPersonalKey(key):
+			return fmt.Sprintf("[redacted len=%d]", utf8.RuneCountInString(t))
+		}
+		return t
+	case float64:
+		if isAccountNumberKey(key) {
+			return maskDigits(strconv.FormatFloat(t, 'f', -1, 64))
+		}
+		return t
+	default:
+		return v
+	}
+}
+
+func isAccountNumberKey(key string) bool {
+	k := strings.ToLower(key)
+	return strings.Contains(k, "account_number") || strings.HasSuffix(k, "account_no") || k == "bank_account"
+}
+
+// isPersonalKey names the fields that hold a person. A bare "name" is left alone: in
+// Singapay's answers it is the bank's short name ("BRI") or the sub-account's business
+// name, and both help read a refusal.
+func isPersonalKey(key string) bool {
+	switch strings.ToLower(key) {
+	case "account_name", "bank_account_name", "holder_name", "account_holder_name",
+		"beneficiary_name", "full_name", "short_name", "customer_name",
+		"email", "phone", "phone_number", "msisdn":
+		return true
+	}
+	return false
+}
+
+// maskDigits keeps the last four characters and stars the rest; four or fewer are starred
+// whole, because "1234" masked to "1234" is not a mask.
+func maskDigits(s string) string {
+	const visible = 4
+	if len(s) <= visible {
+		return strings.Repeat("*", len(s))
+	}
+	return strings.Repeat("*", len(s)-visible) + s[len(s)-visible:]
+}
+
+// truncateText cuts s to at most limit bytes without splitting a UTF-8 sequence, and marks
+// the cut.
+func truncateText(s string, limit int) string {
+	if len(s) <= limit {
+		return s
+	}
+	cut := limit
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "…"
+}
 
 // Outcome reports what this failure implies about the money. See [Outcome].
 //

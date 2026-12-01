@@ -273,6 +273,59 @@ func TestClassifyExtractsFieldErrors(t *testing.T) {
 	if _, ok := e.Fields["amount"]; !ok {
 		t.Errorf("Fields = %v, want the amount detail", e.Fields)
 	}
+	if got, want := e.Reason(), "amount: must be at least 10000"; got != want {
+		t.Errorf("Reason() = %q, want %q", got, want)
+	}
+}
+
+// The OpenAPI example of a 422 carries its explanation in data.message, next to an echo
+// of the request, and has no data.errors at all.
+func TestClassifyKeepsDataMessage(t *testing.T) {
+	srv := newServer(t, nil, func(w http.ResponseWriter, r *http.Request, c *capture) {
+		writeJSON(w, 422, `{"response_code":"SP018","response_message":"Validation error","data":{`+
+			`"account_id":"01K5G4FZZ18DMK0M5QTR8Y9QY9","reference_number":"11111111118","amount":61000,`+
+			`"notes":"beli ketoprak","bank_code":null,"bank_account_number":"11111111118",`+
+			"\"message\":\"Validation error `bank_code`: `The bank code field is required.`\"}}")
+	})
+	c := testClient(t, srv.URL)
+
+	_, err := c.Disburse(context.Background(), DisburseRequest{AccountID: "01K9", ReferenceNumber: "R"})
+	e, _ := AsError(err)
+	if e == nil {
+		t.Fatal("want a *Error")
+	}
+	if e.Code != CodeValidationError || e.Outcome() != OutcomeRefused {
+		t.Errorf("Code = %q, Outcome = %v, want SP018 refused", e.Code, e.Outcome())
+	}
+	want := "Validation error `bank_code`: `The bank code field is required.`"
+	if e.Detail != want {
+		t.Errorf("Detail = %q, want %q", e.Detail, want)
+	}
+	if e.Reason() != want {
+		t.Errorf("Reason() = %q, want %q", e.Reason(), want)
+	}
+	if len(e.Body) == 0 {
+		t.Error("the raw body must be kept")
+	}
+}
+
+// data.errors in a shape other than field → messages is kept rather than dropped, and does
+// not cost data.message.
+func TestClassifyKeepsUnexpectedErrorsShape(t *testing.T) {
+	srv := newServer(t, nil, func(w http.ResponseWriter, r *http.Request, c *capture) {
+		writeJSON(w, 422, `{"response_code":"SP018","response_message":"Validation error",`+
+			`"data":{"errors":["account is not eligible"],"message":"Validation failed"}}`)
+	})
+	c := testClient(t, srv.URL)
+
+	_, err := c.Disburse(context.Background(), DisburseRequest{AccountID: "01K9", ReferenceNumber: "R"})
+	e, _ := AsError(err)
+	if e == nil {
+		t.Fatal("want a *Error")
+	}
+	if got, want := e.Reason(), "errors: account is not eligible; Validation failed"; got != want {
+		t.Errorf("Reason() = %q, want %q", got, want)
+	}
 }
 
 func TestTransportFailureIsUnknownOutcome(t *testing.T) {

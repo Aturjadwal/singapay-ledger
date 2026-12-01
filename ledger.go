@@ -1413,6 +1413,15 @@ func maskAccountNumber(accountNumber string) string {
 	return strings.Repeat("*", len(accountNumber)-visible) + accountNumber[len(accountNumber)-visible:]
 }
 
+// maskAccountNumberIn masks every occurrence of accountNumber inside s. A number of four
+// digits or fewer is left alone: it would match amounts and dates as easily as itself.
+func maskAccountNumberIn(s, accountNumber string) string {
+	if s == "" || len(accountNumber) <= 4 {
+		return s
+	}
+	return strings.ReplaceAll(s, accountNumber, maskAccountNumber(accountNumber))
+}
+
 // recordPayoutFailure decides what a failed money-out call means for the row, and it turns
 // on one question: do we know the payout did not happen?
 //
@@ -1432,11 +1441,20 @@ func (c *LedgerClient) recordPayoutFailure(ctx context.Context, account *domain.
 	outcome := singapay.OutcomeUnknown
 	var code singapay.ResponseCode
 	var statusCode int
+	var reason, body string
 	if e, ok := singapay.AsError(gwErr); ok {
 		outcome = e.Outcome()
 		code = e.Code
 		statusCode = e.StatusCode
+		reason = e.Reason()
+		body = e.LogBody()
 	}
+
+	// LogBody masks account numbers by their JSON key. Singapay may also quote the number
+	// in its own sentence, so the one number this payout went to is masked wherever it
+	// appears.
+	reason = maskAccountNumberIn(reason, disbursement.BankAccount.AccountNumber)
+	body = maskAccountNumberIn(body, disbursement.BankAccount.AccountNumber)
 
 	c.logger.ErrorContext(ctx, "Singapay disbursement failed",
 		"disbursement_id", disbursement.UUID,
@@ -1444,6 +1462,11 @@ func (c *LedgerClient) recordPayoutFailure(ctx context.Context, account *domain.
 		"response_code", string(code),
 		"status_code", statusCode,
 		"outcome", outcome.String(),
+		// What Singapay said was wrong (data.errors, then data.message) and the answer
+		// itself. A bare "SP018 Validation error" names no field; these two do, and nothing
+		// else keeps them: failure_reason stores only the error line.
+		"upstream_reason", reason,
+		"upstream_body", body,
 		"error", gwErr,
 	)
 

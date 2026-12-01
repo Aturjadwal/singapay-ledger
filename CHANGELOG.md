@@ -4,6 +4,29 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed — a refused payout logs what Singapay said was wrong (v0.12.1)
+
+On 2026-12-01 four payouts of one seller were refused with `SP018 Validation error` (HTTP 422),
+and nothing we kept said which field. The client already read `data.errors` into `Error.Fields`
+and kept the raw `Body`, but neither reached a log line or the row: `Error()` renders only the
+code, `response_message` and the HTTP status, and that string is all the ERROR line and
+`failure_reason` held.
+
+- **`Error.Detail`**: `data.message` on an error envelope. Singapay documents SP018 detail two
+  ways: the response-code reference says `data.errors`, while the OpenAPI examples send one sentence in
+  `data.message`. Both are kept. A `data.errors` that is not field → messages is kept under
+  `errors` instead of dropped.
+- **`Error.Reason()`**: `data.errors` (fields sorted by name), then `data.message`, as one line of
+  at most 1 KB. It is `""` when Singapay sent neither.
+- **`Error.LogBody()`**: the raw body made safe for a log line, at most 2 KB. Account numbers keep their
+  last four digits, and holder names, emails and phone numbers become `[redacted len=N]`. In a
+  body that is not JSON, every run of six or more digits is masked.
+- **"Singapay disbursement failed"** (ERROR, every money-out failure) carries `upstream_reason`
+  and `upstream_body`. The payout's own beneficiary number is also masked wherever Singapay quotes
+  it.
+- Not changed: `Error()`, and so a refused payout's `failure_reason`, which the app and the web
+  show the seller as "Alasan". No migration.
+
 ### Changed — a failed platform-fee row is logged once, by the caller, with everything the ledger knew (v0.12.0)
 
 The sweep logged every failed row at ERROR and returned it; the consuming service's settlement

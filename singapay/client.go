@@ -337,14 +337,23 @@ func classify(status int, env *envelope, raw []byte) *Error {
 		message = http.StatusText(status)
 	}
 
-	// SP018 puts per-field detail in data.errors.
+	// SP018 detail comes in two shapes, and Singapay documents both: the response-code
+	// reference sends data.errors (field → messages), while the OpenAPI examples send one
+	// sentence in data.message ("Validation error `bank_code`: `The bank code field is
+	// required.`"). Both are kept. Each part is decoded on its own, so an unexpected
+	// shape in one does not lose the other.
 	fields := env.Errors
+	var detail string
 	if len(env.Data) > 0 {
-		var detail struct {
-			Errors map[string]any `json:"errors"`
+		var data struct {
+			Errors  json.RawMessage `json:"errors"`
+			Message json.RawMessage `json:"message"`
 		}
-		if err := json.Unmarshal(env.Data, &detail); err == nil && len(detail.Errors) > 0 {
-			fields = detail.Errors
+		if err := json.Unmarshal(env.Data, &data); err == nil {
+			if f := decodeFieldErrors(data.Errors); len(f) > 0 {
+				fields = f
+			}
+			detail = rawText(data.Message)
 		}
 	}
 
@@ -353,8 +362,39 @@ func classify(status int, env *envelope, raw []byte) *Error {
 		Code:       env.ResponseCode,
 		Message:    message,
 		Fields:     fields,
+		Detail:     detail,
 		Body:       raw,
 	}
+}
+
+// decodeFieldErrors reads data.errors. The documented shape is an object of field →
+// messages; a bare list or string is kept under "errors" rather than dropped.
+func decodeFieldErrors(raw json.RawMessage) map[string]any {
+	if len(bytes.TrimSpace(raw)) == 0 || string(bytes.TrimSpace(raw)) == "null" {
+		return nil
+	}
+	var byField map[string]any
+	if err := json.Unmarshal(raw, &byField); err == nil {
+		return byField
+	}
+	var other any
+	if err := json.Unmarshal(raw, &other); err == nil && other != nil {
+		return map[string]any{"errors": other}
+	}
+	return nil
+}
+
+// rawText reads a JSON value as text: a string as itself, anything else as its JSON.
+func rawText(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err == nil {
+		return s
+	}
+	return string(trimmed)
 }
 
 // Pagination is the page metadata on list endpoints.

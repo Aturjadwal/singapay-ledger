@@ -2,7 +2,9 @@ package singapay
 
 import (
 	"errors"
+	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 // TestOutcomeClassification pins the decision that keeps a payout from being made twice.
@@ -157,5 +159,113 @@ func TestTransactionStatusUnknownCode(t *testing.T) {
 	}
 	if s.Succeeded() {
 		t.Error("an unknown status must not be treated as success")
+	}
+}
+
+// Reason is the line a refusal is read by, so its order is fixed: fields sorted by name,
+// each field's messages in Singapay's order, then data.message.
+func TestReasonRendersFieldsThenDetail(t *testing.T) {
+	e := &Error{
+		StatusCode: 422,
+		Code:       CodeValidationError,
+		Message:    "Validation error",
+		Fields: map[string]any{
+			"bank_code": []any{"The bank code field is required."},
+			"amount":    []any{"The amount must be at least 10000.", "The amount must be a number."},
+		},
+		Detail: "Validation error `bank_code`: `The bank code field is required.`",
+	}
+
+	want := "amount: The amount must be at least 10000. | The amount must be a number.; " +
+		"bank_code: The bank code field is required.; " +
+		"Validation error `bank_code`: `The bank code field is required.`"
+	if got := e.Reason(); got != want {
+		t.Errorf("Reason() =\n  %q\nwant\n  %q", got, want)
+	}
+}
+
+func TestReasonIsEmptyWhenSingapaySaysNothing(t *testing.T) {
+	if got := (&Error{StatusCode: 422, Code: CodeValidationError, Message: "Validation error"}).Reason(); got != "" {
+		t.Errorf("Reason() = %q, want empty", got)
+	}
+	var none *Error
+	if got := none.Reason(); got != "" {
+		t.Errorf("nil Reason() = %q, want empty", got)
+	}
+}
+
+// Error() is stored as a refused payout's failure_reason, which the app and the web show
+// the seller as "Alasan". Singapay's detail goes to the logs; that line must not change.
+func TestErrorStringLeavesTheReasonOut(t *testing.T) {
+	e := &Error{
+		StatusCode: 422,
+		Code:       CodeValidationError,
+		Message:    "Validation error",
+		Fields:     map[string]any{"bank_code": []any{"The bank code field is required."}},
+		Detail:     "Validation error `bank_code`: `The bank code field is required.`",
+	}
+
+	if got, want := e.Error(), "singapay: SP018 (Validation error): Unprocessable Entity"; got != want {
+		t.Errorf("Error() = %q, want %q", got, want)
+	}
+}
+
+// An SP003 answer echoes the beneficiary's account number and the bank's name for its
+// holder. The log keeps the shape and the messages, not the person.
+func TestLogBodyMasksAccountNumbersAndHolders(t *testing.T) {
+	e := &Error{Body: []byte(`{"response_code":"SP003","response_message":"Insufficient Balance",` +
+		`"data":{"reference_number":"R-1","amount":61000,"bank_account_number":"712739123020001",` +
+		`"bank":{"code":"002","name":"BRI","account_name":"Bambang Sutrisno","account_number":1231234567},` +
+		`"message":"Saldo tidak cukup"}}`)}
+
+	got := e.LogBody()
+
+	for _, leaked := range []string{"712739123020001", "1231234567", "Bambang"} {
+		if strings.Contains(got, leaked) {
+			t.Errorf("LogBody() leaked %q: %s", leaked, got)
+		}
+	}
+	for _, kept := range []string{
+		`"bank_account_number":"***********0001"`,
+		`"account_number":"******4567"`,
+		`"account_name":"[redacted len=16]"`,
+		`"name":"BRI"`,
+		`"amount":61000`,
+		`"reference_number":"R-1"`,
+		`"response_code":"SP003"`,
+		`"message":"Saldo tidak cukup"`,
+	} {
+		if !strings.Contains(got, kept) {
+			t.Errorf("LogBody() lost %s: %s", kept, got)
+		}
+	}
+}
+
+func TestLogBodyMasksDigitRunsInText(t *testing.T) {
+	e := &Error{Body: []byte("<html>account 712739123020001 rejected, code 422</html>")}
+
+	got := e.LogBody()
+
+	if strings.Contains(got, "712739123020001") {
+		t.Errorf("LogBody() leaked the account number: %s", got)
+	}
+	if !strings.Contains(got, "***********0001") || !strings.Contains(got, "code 422") {
+		t.Errorf("LogBody() = %q, want the number masked and the short code kept", got)
+	}
+}
+
+func TestLogBodyIsBounded(t *testing.T) {
+	e := &Error{Body: []byte(`{"data":{"message":"` + strings.Repeat("é", 4000) + `"}}`)}
+
+	got := e.LogBody()
+
+	if len(got) > maxLogBody+len("…") {
+		t.Errorf("LogBody() is %d bytes, want at most %d", len(got), maxLogBody+len("…"))
+	}
+	if !utf8.ValidString(got) {
+		t.Error("LogBody() cut a UTF-8 sequence in half")
+	}
+	if (&Error{}).LogBody() != "" {
+		t.Error("an empty body should log as empty")
 	}
 }
