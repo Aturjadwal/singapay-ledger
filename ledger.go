@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/Aturjadwal/singapay-ledger/domain"
 	"github.com/Aturjadwal/singapay-ledger/ledgererr"
@@ -1203,7 +1204,7 @@ func (c *LedgerClient) executePayout(ctx context.Context, account *domain.Accoun
 		BankCode:          disbursement.BankAccount.BankCode,
 		BankAccountNumber: disbursement.BankAccount.AccountNumber,
 		Amount:            disbursement.NetAmount(),
-		Notes:             disbursement.UUID,
+		Notes:             payoutNotes(disbursement.UUID),
 	}
 
 	// The body is built before the log line, not after, so the line can carry it. A payout
@@ -1411,6 +1412,34 @@ func maskAccountNumber(accountNumber string) string {
 		return strings.Repeat("*", len(accountNumber))
 	}
 	return strings.Repeat("*", len(accountNumber)-visible) + accountNumber[len(accountNumber)-visible:]
+}
+
+// maxPayoutNotes is the shortest notes limit Singapay documents: 50 characters on the v1
+// transfer and on e-wallet top-up (the v2 transfer allows 100).
+const maxPayoutNotes = 50
+
+// payoutNotes is the notes a payout carries: the disbursement's UUID, written in the
+// characters Singapay accepts there.
+//
+// Singapay refuses a disbursement whose notes holds anything but letters, digits, spaces
+// and "/": SP018 "Validation error 'notes': 'The notes field format is invalid.'", first
+// seen 2026-12-01 on every payout, which until 2026-11-26 had gone through with the same
+// UUID. Its OpenAPI states the rule on e-wallet top-up notes ("Notes only allows space,
+// alphanumeric, non-latin letter, non-latin numeric, and "/" characters"). A UUID's hyphens
+// are outside it, so they are dropped; the 32 hex digits still name the row. Nothing matches
+// payouts by notes: the webhook and the inquiry go by reference_number.
+func payoutNotes(disbursementUUID string) string {
+	var b strings.Builder
+	for _, r := range disbursementUUID {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == ' ' || r == '/' {
+			b.WriteRune(r)
+		}
+	}
+	notes := []rune(b.String())
+	if len(notes) > maxPayoutNotes {
+		notes = notes[:maxPayoutNotes]
+	}
+	return string(notes)
 }
 
 // maskAccountNumberIn masks every occurrence of accountNumber inside s. A number of four

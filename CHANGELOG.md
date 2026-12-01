@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed — a payout's notes are written in the characters Singapay accepts (v0.12.2)
+
+Since 2026-12-01 Singapay refuses every bank payout whose `notes` holds a character other than
+letters, digits, spaces and "/", with `SP018 Validation error 'notes': 'The notes field format is
+invalid.'` (seen through v0.12.1's `upstream_reason`). The ledger sent the disbursement's UUID,
+and its hyphens are outside that set. The same notes had gone through until 2026-11-26.
+
+- `notes` on `POST /api/v2.0/disbursement/transfer` is the disbursement UUID without its hyphens
+  (32 hex digits), filtered to letters, digits, spaces and "/" and cut at 50 characters
+  (`payoutNotes`).
+- Unchanged: `reference_number` (the payout reference, which the webhook and the inquiry match
+  by), the amount, the reservation, and the notes on Singapay's past records. No migration.
+
 ### Fixed — a refused payout logs what Singapay said was wrong (v0.12.1)
 
 On 2026-12-01 four payouts of one seller were refused with `SP018 Validation error` (HTTP 422),
